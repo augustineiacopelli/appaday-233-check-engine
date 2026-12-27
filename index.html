@@ -65,6 +65,7 @@ button:disabled{opacity:.45;cursor:default}
 input[type=text]{width:100%;min-width:0;min-height:48px;padding:9px 12px;border-radius:12px;border:2px solid #7f8a82;background:#fff}
 label,.label{display:block;font-weight:700;font-size:15px;margin-bottom:4px}
 .check{display:flex;gap:12px;align-items:center;min-height:48px;font-weight:700;font-size:16px;margin:0}
+.flag{border-left:6px solid var(--week);padding:2px 0 2px 10px}.flag.fail{border-left-color:var(--stop)}
 .check.card{flex-direction:row;align-items:center}
 .check input{width:24px;height:24px;flex:none;accent-color:var(--accent)}
 .dim{color:var(--dim);font-size:15px}
@@ -303,6 +304,30 @@ var Core = (function () {
     return null;
   }
 
+  // Mode 06 on CAN cars: 46, then nine bytes per result: MID TID unit value min max.
+  function decodeTests(reply, mid) {
+    var out = [];
+    assemble(reply.lines).msgs.forEach(function (m) {
+      var d = m.data;
+      if (m.kind === "old" || d[0] !== 0x46 || d[1] !== mid) return;
+      for (var i = 1; i + 9 <= d.length; i += 9) {
+        var signed = d[i + 2] >= 0x80;
+        var num = function (k) { var x = d[i + k] * 256 + d[i + k + 1]; return signed && x > 32767 ? x - 65536 : x; };
+        out.push({ mid: d[i], tid: d[i + 1], signed: signed, value: num(3), min: num(5), max: num(7) });
+      }
+    });
+    return out;
+  }
+  function decodeMids(reply, base) {
+    var out = [];
+    assemble(reply.lines).msgs.forEach(function (m) {
+      var d = m.data;
+      if (m.kind === "old" || d[0] !== 0x46 || d[1] !== base || d.length < 6) return;
+      for (var i = 0; i < 32; i++) if (d[2 + (i >> 3)] >> (7 - (i & 7)) & 1 && out.indexOf(base + i + 1) < 0) out.push(base + i + 1);
+    });
+    return out;
+  }
+
   // Gauges. f gets the data bytes after mode and PID. metric value first.
   var trim = function (d) { return d[0] * 100 / 128 - 100; }, pct = function (d) { return d[0] * 100 / 255; };
   var temp = function (d) { return d[0] - 40; }, word = function (d) { return d[0] * 256 + d[1]; };
@@ -378,7 +403,7 @@ var Core = (function () {
 
   // ---------- session ----------
   function Err(kind, msg) { var e = new Error(msg || kind); e.kind = kind; return e; }
-  var READ_ONLY = /^(AT(Z|I|E0|L0|S0|H1|AT1|SP0|DPN|RV)|01[0-9A-F]{2}|03|07|0A|0902)$/;
+  var READ_ONLY = /^(AT(Z|I|E0|L0|S0|H1|AT1|SP0|DPN|RV)|01[0-9A-F]{2}|06[0-9A-F]{2}|03|07|0A|0902)$/;
 
   // opts: { log(entry), timers: {set, clear}, now() }
   function Session(transport, opts) {
@@ -477,6 +502,32 @@ var Core = (function () {
       var d = pidData(await self.cmd("01" + g.pid, 4000), g.pid, g.n);
       return d ? g.f(d) : null;
     };
+    // The extra readings for the early warning check. All of them only read.
+    self.health = async function () {
+      var hx = function (n) { return ("0" + n.toString(16)).slice(-2).toUpperCase(); };
+      var sup = self.supported || {}, data = { tests: [], mode06: false };
+      var pid = async function (id, n, f) {
+        if (!sup[id]) return null;
+        var d = pidData(await self.cmd("01" + id, 4000), id, n);
+        return d ? f(d) : null;
+      };
+      data.rpm = await pid("0C", 2, function (d) { return word(d) / 4; }) || 0;
+      data.coolant = await pid("05", 1, temp);
+      data.runtime = await pid("1F", 2, word);
+      data.stft1 = await pid("06", 1, trim); data.ltft1 = await pid("07", 1, trim);
+      data.stft2 = await pid("08", 1, trim); data.ltft2 = await pid("09", 1, trim);
+      data.volts = await pid("42", 2, function (d) { return word(d) / 1000; });
+      if (data.volts === null) data.volts = await self.volts();
+      var mids = [];
+      for (var base = 0; base <= 0xA0; base += 0x20) {
+        var got = decodeMids(await self.cmd("06" + hx(base), 6000), base);
+        mids = mids.concat(got.filter(function (m) { return m % 32; }));
+        if (got.indexOf(base + 32) < 0) break;
+      }
+      for (var i = 0; i < mids.length && i < 60; i++) data.tests = data.tests.concat(decodeTests(await self.cmd("06" + hx(mids[i]), 6000), mids[i]));
+      data.mode06 = data.tests.length > 0;
+      return data;
+    };
     self.volts = async function () {
       var r = await self.cmd("ATRV"), m = /(\d+\.\d+)/.exec(r.lines.join(" "));
       return m ? +m[1] : null;
@@ -525,7 +576,7 @@ var Core = (function () {
   }
 
   return { cleanReply: cleanReply, assemble: assemble, decodeCodes: decodeCodes, decodeStatus: decodeStatus, decodeVin: decodeVin, decodeSupported: decodeSupported,
-    pidData: pidData, PIDS: PIDS, dtc: dtc, normalizeCode: normalizeCode, describeCode: describeCode, maskVin: maskVin, Session: Session, settleStored: settleStored, overall: overall };
+    pidData: pidData, decodeTests: decodeTests, decodeMids: decodeMids, PIDS: PIDS, dtc: dtc, normalizeCode: normalizeCode, describeCode: describeCode, maskVin: maskVin, Session: Session, settleStored: settleStored, overall: overall };
 })();
 if (typeof module !== "undefined") module.exports = Core;
 </script>
@@ -544,6 +595,7 @@ var Sim = (function () {
     misfire: { name: "Shaking engine, several codes", lit: true, stored: ["P0300", "P0302", "P0171", "P0174"], pending: ["P0316"], permanent: ["P0300"], net: "can29", rpm: 610, rough: true },
     hot: { name: "Overheating engine", lit: true, stored: ["P0217"], pending: [], permanent: [], net: "can11", rpm: 800, coolant: 121 },
     older: { name: "2002 car, cheap slow reader", lit: true, stored: ["P0455", "P0128"], pending: ["P0442"], permanent: [], net: "old", rpm: 850, noVin: true, noPerm: true, slow: true, noisy: true, noHeaders: true },
+    early: { name: "No light yet, trouble building", lit: false, stored: [], pending: ["P0302"], permanent: [], net: "can11", rpm: 730, ltft: 12, misfire: [1, 14, 0, 1], cat: 88 },
     dropout: { name: "Reader that cuts out", lit: true, stored: ["P0420"], pending: [], permanent: [], net: "can11", rpm: 700, dropAt: "07" }
   };
   var VIN = "1ZZSM00T4AA000233"; // made up
@@ -585,10 +637,27 @@ var Sim = (function () {
       t++;
       var w = Math.sin(t / 5), r = state.running;
       var rpm = r ? src.rpm + w * 25 + (src.rough ? (rand() - .5) * 260 : 0) : 0, hot = src.coolant || 91;
-      var v = { "04": r ? 60 + w * 6 : 0, "05": hot + 40, "06": 128 + w * 5 + (src.rough ? 18 : 0), "07": src.rough ? 150 : 131, "0B": r ? 34 : 98, "0D": 0, "0F": 61, "11": 38, "2F": 160, "46": 48 }[pid];
+      var v = { "04": r ? 60 + w * 6 : 0, "05": hot + 40, "06": 128 + w * 5 + (src.rough ? 18 : 0), "07": src.ltft ? 128 + src.ltft * 1.28 : src.rough ? 150 : 131, "0B": r ? 34 : 98, "0D": 0, "0F": 61, "11": 38, "2F": 160, "46": 48 }[pid];
       if (v !== undefined) return [Math.round(v)];
-      if (pid === "0C") v = Math.round(rpm * 4); else if (pid === "10") v = r ? Math.round(380 + w * 30) : 0; else if (pid === "42") v = Math.round((r ? 14.1 : 12.4) * 1000 + w * 40); else return null;
+      if (pid === "1F") v = r ? 1260 : 0;
+      else if (pid === "0C") v = Math.round(rpm * 4); else if (pid === "10") v = r ? Math.round(380 + w * 30) : 0; else if (pid === "42") v = Math.round((r ? 14.1 : 12.4) * 1000 + w * 40); else return null;
       return [v >> 8, v & 255];
+    }
+    // Mode 06: oxygen sensor, catalyst and four cylinders.
+    function selfTests(mid) {
+      var all = [0x01, 0x21, 0xA2, 0xA3, 0xA4, 0xA5];
+      if (src.net === "old") return ["NO DATA"];
+      if (mid % 32 === 0) {
+        var bits = [0, 0, 0, 0];
+        all.concat([0x20, 0x40, 0x60, 0x80, 0xA0]).forEach(function (m) { var i = m - mid - 1; if (i >= 0 && i < 32) bits[i >> 3] |= 128 >> (i & 7); });
+        return frame(0, [0x46, mid].concat(bits));
+      }
+      var rec = function (tid, uas, v, lo, hi) { return [mid, tid, uas, v >> 8, v & 255, lo >> 8, lo & 255, hi >> 8, hi & 255]; };
+      if (mid === 0x01) return frame(0, [0x46].concat(rec(0x05, 0x10, 40, 0, 100)));
+      if (mid === 0x21) return frame(0, [0x46].concat(rec(0x80, 0x20, car.stored.indexOf("P0420") >= 0 ? 210 : src.cat || 45, 0, car.stored.indexOf("P0420") >= 0 ? 180 : 100)));
+      if (all.indexOf(mid) < 0) return ["NO DATA"];
+      var n = (src.misfire || [0, 1, 0, 0])[mid - 0xA2];
+      return frame(0, [0x46].concat(rec(0x0B, 0x24, n, 0, 65535), rec(0x0C, 0x24, n, 0, 65535)));
     }
     function answer(c) {
       if (c === "ATZ") { headers = false; echo = true; spaces = true; return ["", "ELM327 v1.5"]; }
@@ -600,7 +669,7 @@ var Sim = (function () {
       if (/^ATH/.test(c)) { if (src.noHeaders) return ["?"]; headers = c === "ATH1"; return ["OK"]; }
       if (/^AT/.test(c)) return ["OK"];
       if (c === "0100") {
-        var a = frame(0, [0x41, 0, 0x1E, 0x3F, 0x80, src.net === "old" ? 0 : 1]);
+        var a = frame(0, [0x41, 0, 0x1E, 0x3F, 0x80, src.net === "old" ? 0 : 3]);
         return (src.twoEcus ? a.concat(frame(1, [0x41, 0, 0x88, 0x18, 0, 1])) : a);
       }
       if (c === "0120") return frame(0, [0x41, 0x20, 0, 2, 0, 1]);
@@ -618,6 +687,7 @@ var Sim = (function () {
         car.stored = []; car.pending = []; car.lit = false; state.cleared = true;
         return frame(0, [0x44]);
       }
+      if (/^06/.test(c)) return selfTests(parseInt(c.slice(2), 16));
       if (/^01/.test(c)) { var d = live(c.slice(2)); return d ? frame(0, [0x41, parseInt(c.slice(2), 16)].concat(d)) : ["NO DATA"]; }
       return ["?"];
     }
@@ -837,13 +907,178 @@ U0100: {"name":"Lost contact with the engine computer","verdict":"week","why":"O
 };
 if (typeof module !== "undefined") module.exports = CODES;
 </script>
+<script id="ce-health">
+// Check Engine: early warnings. Pure: no DOM, Bluetooth or storage.
+// Levels: fail (outside a limit now) and watch (not failing, worth an eye).
+// Sources for the limits: fuel trim aa1car.com/library/what_is_fuel_trim.htm ; charging voltage
+// firestonecompleteautocare.com/blog/batteries/car-battery-voltage ; thermostat Toyota 2ZR-FE repair data
+// (opens 176 to 183 F, closed below 171 F). "Close to the limit" and the misfire comparison are this app's own rules.
+var Health = (function () {
+  "use strict";
+  var NEAR = 0.85;
+  var CANNOT = "A scan cannot see brake pads, tires, the oil level or its condition, other fluids, belts, hoses or suspension. It is not a battery test either.";
+  var F = function (c) { return Math.round(c * 9 / 5 + 32) + " F"; };
+
+  function monitorName(mid) {
+    if (mid >= 0xA2 && mid <= 0xAD) return "Misfire, cylinder " + (mid - 0xA1);
+    if (mid === 0xA1) return "Misfire, all cylinders";
+    if (mid >= 0x01 && mid <= 0x10) return "Oxygen sensor " + mid;
+    if (mid >= 0x21 && mid <= 0x24) return "Catalytic converter, bank " + (mid - 0x20);
+    if (mid >= 0x31 && mid <= 0x34) return "EGR system";
+    if (mid >= 0x35 && mid <= 0x38) return "Variable valve timing";
+    if (mid >= 0x39 && mid <= 0x3D) return "Fuel vapor (EVAP) system";
+    if (mid >= 0x41 && mid <= 0x50) return "Oxygen sensor heater";
+    if (mid >= 0x61 && mid <= 0x64) return "Heated catalyst";
+    if (mid >= 0x71 && mid <= 0x74) return "Secondary air system";
+    if (mid >= 0x81 && mid <= 0x84) return "Fuel system";
+    return "Self test " + ("0" + mid.toString(16)).slice(-2).toUpperCase();
+  }
+
+  // One self test result (raw numbers) -> "fail" | "near" | "ok" | "none" (not run). used: 0..1 of the way to a limit.
+  function judge(t) {
+    if (!t.value && !t.min && !t.max) return { state: "none", used: null };
+    if (t.value < t.min || t.value > t.max) return { state: "fail", used: 1 };
+    var floor = t.signed ? -32768 : 0, ceil = t.signed ? 32767 : 65535;
+    var low = t.min !== 0 && t.min > floor, high = t.max < ceil, used = null;
+    if (low && high && t.max > t.min) used = Math.abs((t.value - t.min) / (t.max - t.min) * 2 - 1);
+    else if (high && t.max > 0) used = Math.max(0, t.value / t.max);
+    else if (low && t.min > 0 && t.value > 0) used = t.min / t.value;
+    if (used === null) return { state: "ok", used: null };
+    // With both limits real, "near" means in the outer 15% of the band.
+    return { state: used >= (low && high ? 0.7 : NEAR) ? "near" : "ok", used: used };
+  }
+
+  // The code note that describes the same system as a self test.
+  function CODE_FOR(name) {
+    var pairs = [[/^Catalytic.*bank 1/, "P0420"], [/^Catalytic.*bank 2/, "P0430"], [/EVAP/, "P0455"], [/EGR/, "P0401"], [/valve timing/, "P0011"], [/Oxygen sensor heater/, "P0135"], [/Oxygen sensor/, "P0133"], [/^Fuel system/, "P0171"]];
+    for (var i = 0; i < pairs.length; i++) if (pairs[i][0].test(name)) return pairs[i][1];
+    return "";
+  }
+
+  // data: { tests, coolant, volts, rpm, runtime, stft1, ltft1, stft2, ltft2, mode06 }
+  // scan: codes from the same reading. earlier: snapshots of the same car, newest first.
+  function assess(data, scan, earlier, table) {
+    var items = [], fine = [], skipped = [];
+    // look: what is often behind it, taken from the code notes for the matching fault.
+    var why = function (code) { return table && table[code] ? table[code].why : ""; };
+    var add = function (level, title, text, code) { items.push({ level: level, title: title, text: text, look: code ? why(code) : "" }); };
+    var running = data.rpm > 0, warm = data.coolant !== null && data.coolant >= 70;
+
+    if (scan.pending.length) add("watch", "Pending code: " + scan.pending.join(", "), "The car saw this fault once and has not confirmed it, so the light may stay off for now.", scan.pending[0]);
+    if (scan.stored.length && !scan.light) add("watch", "Stored code with the light off: " + scan.stored.join(", "), "An earlier fault is still on record.", scan.stored[0]);
+    if (scan.stored.length && scan.light) add("fail", "Code with the light on: " + scan.stored.join(", "), "See the code cards for what to do.");
+
+    var banks = [[1, data.stft1, data.ltft1], [2, data.stft2, data.ltft2]].filter(function (b) { return b[1] !== null && b[2] !== null; });
+    if (!running || !warm) skipped.push("Fuel trim (needs a warm, running engine)");
+    else if (!banks.length) skipped.push("Fuel trim (this car did not report it)");
+    else banks.forEach(function (b) {
+      var total = b[1] + b[2], worst = Math.abs(total) > Math.abs(b[2]) ? total : b[2], n = Math.abs(worst);
+      var way = worst > 0 ? "adding fuel (running lean, such as an air leak or weak fuel supply)" : "cutting fuel (running rich, such as a leaking injector or a bad sensor)";
+      var say = "Bank " + b[0] + " is " + Math.round(n) + "% " + way + ".";
+      if (n >= 20) add("fail", "Fuel trim far off", say + " Around 20 to 25% is where cars set a lean or rich code.", worst > 0 ? "P0171" : "P0172");
+      else if (n >= 10) add("watch", "Fuel trim drifting", say + " Near zero is healthy. Past 10% is worth a look.", worst > 0 ? "P0171" : "P0172");
+      else fine.push("Fuel trim, bank " + b[0] + " (" + (worst > 0 ? "+" : "") + Math.round(worst) + "%)");
+    });
+
+    var v = data.volts;
+    if (v === null) skipped.push("Charging voltage");
+    else if (running) {
+      if (v <= 12.0 || v >= 15.2) add("fail", "Charging voltage " + v.toFixed(1) + " V", v > 13 ? "Too high. The charging system may be overcharging." : "The alternator may not be charging the battery.", "P0562");
+      else if (v < 13.2 || v > 14.9) add("watch", "Charging voltage " + v.toFixed(1) + " V", "Usual running voltage is about 13.7 to 14.7. Many newer cars lower it on purpose, so check it again another day.");
+      else fine.push("Charging voltage (" + v.toFixed(1) + " V)");
+    } else if (v < 12.2) add("watch", "Battery resting at " + v.toFixed(1) + " V", "About 12.2 to 12.6 is usual with the engine off. A short drive, then a battery test, would tell more.");
+    else fine.push("Resting battery voltage (" + v.toFixed(1) + " V)");
+
+    var c = data.coolant;
+    if (c === null) skipped.push("Coolant temperature");
+    else if (c > 115) add("fail", "Engine too hot: " + F(c), "Stop safely and turn the engine off.");
+    else if (c > 107) add("watch", "Running warm: " + F(c), "Check the coolant level when the engine is cold.");
+    else if (running && c < 71 && data.runtime !== null && data.runtime >= 900) add("watch", "Not warming up: " + F(c), "After " + Math.round(data.runtime / 60) + " minutes the engine should be near 180 F or more. The thermostat may be stuck open.");
+    else if (warm) fine.push("Coolant temperature (" + F(c) + ")");
+    else skipped.push("Thermostat (the engine is not warmed up)");
+
+    var run = data.tests.map(function (t) { return { t: t, j: judge(t) }; }).filter(function (x) { return x.j.state !== "none" && !(x.t.mid >= 0xA1 && x.t.mid <= 0xAD); });
+    var bad = {};
+    run.forEach(function (x) {
+      if (x.j.state === "ok") return;
+      var name = monitorName(x.t.mid);
+      if (!bad[name] || x.j.state === "fail") bad[name] = x.j;
+    });
+    Object.keys(bad).forEach(function (name) {
+      var j = bad[name];
+      if (j.state === "fail") add("fail", name + ": self test failed", "The car's own test result is past its limit.", CODE_FOR(name));
+      else add("watch", name + ": close to its limit", "The car's own test still passes, but not by much.", CODE_FOR(name));
+    });
+
+    // Misfire counts: compare cylinders. There is no standard limit for a count.
+    var counts = data.tests.filter(function (t) { return t.mid >= 0xA2 && t.mid <= 0xAD && (t.tid === 0x0B || t.tid === 0x0C); });
+    var per = {};
+    counts.forEach(function (t) { var n = t.mid - 0xA1; per[n] = Math.max(per[n] || 0, t.value); });
+    var cyl = Object.keys(per);
+    var odd = cyl.filter(function (n) {
+      var others = cyl.filter(function (m) { return m !== n; }).map(function (m) { return per[m]; }).sort(function (a, b) { return a - b; });
+      var mid = others.length ? others[Math.floor(others.length / 2)] : 0;
+      return per[n] >= 5 && per[n] >= 3 * mid;
+    });
+    odd.forEach(function (n) { add("watch", "Cylinder " + n + " is misfiring more than the others", per[n] + " misfires counted. A spark plug or ignition coil wearing out often looks like this.", "P030" + n); });
+    if (cyl.length && !odd.length) fine.push("Misfire counts, " + cyl.length + " cylinders");
+
+    var passed = run.length - run.filter(function (x) { return x.j.state !== "ok"; }).length;
+    if (passed) fine.push(passed + (passed === 1 ? " self test" : " self tests") + " passed with room to spare");
+    if (!data.mode06) skipped.push("The car's own test results (this car or reader did not give them)");
+
+    var changes = compare(snapshot(data, scan), earlier && earlier[0]);
+    changes.forEach(function (x) { add("watch", x.title, x.text); });
+
+    items.sort(function (a, b) { return (a.level === "fail" ? 0 : 1) - (b.level === "fail" ? 0 : 1); });
+    return { items: items, fine: fine, skipped: skipped, since: earlier && earlier[0] ? earlier[0].at : null };
+  }
+
+  // The few numbers kept from each scan, to compare with the next one.
+  function snapshot(data, scan) {
+    var used = {};
+    data.tests.forEach(function (t) {
+      var j = judge(t);
+      if (j.used === null || (t.mid >= 0xA1 && t.mid <= 0xAD)) return;
+      used[t.mid + "." + t.tid] = Math.round(j.used * 100) / 100;
+    });
+    var warm = data.rpm > 0 && data.coolant !== null && data.coolant >= 70;
+    return { at: scan.at, trim: warm && data.ltft1 !== null ? Math.round(data.ltft1 * 10) / 10 : null, used: used };
+  }
+  function compare(now, before) {
+    var out = [];
+    if (!before) return out;
+    if (now.trim !== null && before.trim !== null && Math.abs(now.trim - before.trim) >= 5)
+      out.push({ title: "Fuel trim has moved since last time", text: "Long term trim went from " + before.trim + "% to " + now.trim + "%." });
+    Object.keys(now.used).forEach(function (k) {
+      var was = before.used[k], is = now.used[k];
+      if (was !== undefined && is - was >= 0.15 && is >= 0.5)
+        out.push({ title: monitorName(+k.split(".")[0]) + ": closer to its limit than last time", text: "It was " + Math.round(was * 100) + "% of the way to the limit and is now " + Math.round(is * 100) + "%." });
+    });
+    return out;
+  }
+
+  function lines(h) {
+    var L = ["", "Early warnings:"];
+    if (!h.items.length) L.push("Nothing flagged in what was checked.");
+    h.items.forEach(function (i) { L.push((i.level === "fail" ? "FAILING NOW: " : "WATCH: ") + i.title + ". " + i.text); if (i.look) L.push("  Often behind it: " + i.look); });
+    if (h.fine.length) L.push("Looked fine: " + h.fine.join("; ") + ".");
+    if (h.skipped.length) L.push("Not checked: " + h.skipped.join("; ") + ".");
+    L.push(CANNOT);
+    return L;
+  }
+
+  return { CANNOT: CANNOT, monitorName: monitorName, judge: judge, assess: assess, snapshot: snapshot, compare: compare, lines: lines };
+})();
+if (typeof module !== "undefined") module.exports = Health;
+</script>
 <script id="ce-util">
 // Check Engine (AppADay 233): pure helpers for records, verdicts and text. No DOM.
 var Util = (function () {
   "use strict";
   var RANK = { stop: 4, week: 3, unknown: 2, go: 1 };
   var LISTS = ["stored", "pending", "permanent"];
-  var CHECK_ORDER = { connecting: "Connecting", looking: "Finding how it talks", testing: "Testing the reader", car: "Finding your car (up to 30 seconds)", light: "Reading the light", stored: "Stored codes", pending: "Pending codes", permanent: "Permanent codes", vin: "Car's ID" };
+  var CHECK_ORDER = { connecting: "Connecting", looking: "Finding how it talks", testing: "Testing the reader", car: "Finding your car (up to 30 seconds)", light: "Reading the light", stored: "Stored codes", pending: "Pending codes", permanent: "Permanent codes", vin: "Car's ID", health: "Early warning check" };
 
   // A record is what the result screen, saved reports and report text all read.
   function record(scan, more) {
@@ -940,15 +1175,25 @@ var Util = (function () {
     var c = cards(r, table);
     if (c.length) {
       L.push("", "Codes:");
-      c.forEach(function (x) { L.push(x.code + " " + (x.note ? x.note.name : "(no notes)") + (r.typed ? "" : " [" + x.lists.map(function (k) { return LIST_NAME[k]; }).join(", ") + "]")); });
+      c.forEach(function (x) { L.push(x.code + " " + (x.note ? x.note.name : "(no notes)") + (r.typed ? "" : " [" + x.lists.map(function (k) { return LIST_NAME[k]; }).join(", ") + "]"));
+        if (x.note) L.push("  Possible problem: " + x.note.why, "  What to do: " + x.note.now, "  Rough US cost: " + x.note.cost, "");
+      });
     } else L.push("", "Codes: none listed");
     if (r.incomplete) L.push("Incomplete: the reading was cut off.");
     listNotes(r).forEach(function (n) { L.push(n); });
     if (r.missing) L.push(missingLine(r));
     if (r.monitors.length) L.push(monitorLine(r));
     if (includeVin && r.vin) L.push("VIN: " + r.vin);
+    if (r.health) L = L.concat(Health.lines(r.health));
     L.push("", "Read with Check Engine");
     return L.join("\n");
+  }
+
+  // A mail draft: opens in the phone's own mail app, and the person taps Send.
+  function mailLink(r, table, verdict, to) {
+    var head = "Check Engine: " + (r.car || "my car") + ", " + (verdict ? words(r, verdict).title.replace(/\.$/, "") : "report");
+    var body = reportText(r, table, verdict, false).replace(/\n/g, "\r\n");
+    return "mailto:" + encodeURIComponent(to || "").replace(/%40/g, "@") + "?subject=" + encodeURIComponent((r.sim ? "[Simulated] " : "") + head) + "&body=" + encodeURIComponent(body);
   }
 
   // metric value and unit -> what to show
@@ -984,7 +1229,7 @@ var Util = (function () {
 
   return { platform: platform, switchLink: switchLink, RANK: RANK, LISTS: LISTS, LIST_NAME: LIST_NAME, STEPS: CHECK_ORDER, record: record, typedRecord: typedRecord, asScan: asScan, hasCodes: hasCodes,
     needsFlashing: needsFlashing, cards: cards, words: words, monitorLine: monitorLine, missingLine: missingLine, listNotes: listNotes,
-    fill: fill, script: script, dateText: dateText, reportText: reportText, convert: convert, logText: logText };
+    fill: fill, script: script, dateText: dateText, reportText: reportText, mailLink: mailLink, convert: convert, logText: logText };
 })();
 if (typeof module !== "undefined") module.exports = Util;
 </script>
@@ -1000,11 +1245,13 @@ if (typeof module !== "undefined") module.exports = Util;
   var storeOk = true;
   function load() {
     var us = /^en-US/i.test(navigator.language || "");
-    var s = { v: 1, car: "", units: us ? "us" : "metric", reports: [], log: [] };
+    var s = { v: 1, history: [], car: "", email: "", units: us ? "us" : "metric", reports: [], log: [] };
     try {
       var raw = JSON.parse(localStorage.getItem(KEY));
       if (raw && raw.v === 1) {
         if (typeof raw.car === "string") s.car = raw.car.slice(0, 60);
+        if (Array.isArray(raw.history)) s.history = raw.history.filter(function (x) { return x && typeof x.at === "number" && typeof x.key === "string" && x.used; }).slice(0, 24);
+        if (typeof raw.email === "string") s.email = raw.email.slice(0, 100);
         if (raw.units === "us" || raw.units === "metric") s.units = raw.units;
         if (Array.isArray(raw.reports)) s.reports = raw.reports.filter(goodReport).slice(0, 20);
         if (Array.isArray(raw.log)) s.log = raw.log.filter(function (e) { return e && typeof e.cmd === "string" && typeof e.at === "number"; }).slice(-300);
@@ -1214,7 +1461,19 @@ if (typeof module !== "undefined") module.exports = Util;
   async function read(step) {
     var c = conn, scan = await c.session.scan(step), volts = null;
     try { volts = await c.session.volts(); } catch (e) {}
-    return toRecord(scan, volts, c);
+    var rec = toRecord(scan, volts, c);
+    // The early warning check runs after the codes are safely in hand.
+    if (step) step("health");
+    try {
+      var data = await c.session.health();
+      // Compare only with the same car. Simulated cars never mix with real ones.
+      var key = c.sim ? "sim:" + c.demo : "car:" + (scan.vin ? scan.vin.slice(-6) : S.car);
+      var earlier = S.history.filter(function (x) { return x.key === key; });
+      rec.health = Health.assess(data, rec, earlier, CODES);
+      var snap = Health.snapshot(data, rec); snap.key = key;
+      S.history = [snap].concat(S.history).slice(0, 24);
+    } catch (e) { rec.health = null; rec.healthFailed = true; }
+    return rec;
   }
 
   // ---------- settings sheet ----------
@@ -1257,7 +1516,7 @@ if (typeof module !== "undefined") module.exports = Util;
         h("div", { class: "row" }, btn("View", function () { logBox.hidden = !logBox.hidden; logBox.textContent = S.log.length ? text() : "Nothing logged yet."; }),
           btn("Copy", function () { copy(text()); }),
           btn("Clear", function () { S.log = []; save(); logBox.hidden = true; toast("Log cleared"); })), logBox),
-      card(h("h3", {}, "Privacy"), p("Codes, reports and the VIN stay on this phone. Nothing is sent anywhere.")),
+      card(h("h3", {}, "Privacy"), p("Codes, reports, the VIN and your email address stay on this phone. Nothing is sent unless you send it.")),
       card(h("h3", {}, "About"),
         p("Reads standard engine and emissions codes from most cars sold in the US from 1996 on. It does not read airbag or brake computers or maker-only data, and most electric cars do not answer."),
         p("Readers: OBDLink CX is the surest match because its maker publishes how to talk to it. Veepeak OBDCheck BLE+ and other Bluetooth LE readers are likely to work but are not proven here."),
@@ -1430,6 +1689,7 @@ if (typeof module !== "undefined") module.exports = Util;
       misfire: "Several codes at once, worst first.",
       hot: "A code that means stop now.",
       older: "Slow replies, no car ID and no permanent codes.",
+      early: "Light off, but the early warning check finds things.",
       dropout: "What happens when the link dies halfway."
     };
     add(view, [title("Pick a simulated car"), h("label", { class: "check card" }, run, "Engine running"),
@@ -1475,6 +1735,17 @@ if (typeof module !== "undefined") module.exports = Util;
     return d;
   }
 
+  function healthCard(x) {
+    var fails = x.items.filter(function (i) { return i.level === "fail"; }).length, watches = x.items.length - fails;
+    var head = !x.items.length ? "Nothing flagged" : [fails && fails + " failing now", watches && watches + " to watch"].filter(Boolean).join(", ");
+    return h("div", { class: "card", id: "health" }, h("h3", {}, "Early warnings: " + head),
+      x.items.map(function (i) { return h("div", { class: "flag " + i.level }, h("b", {}, (i.level === "fail" ? "Failing now: " : "Watch this: ") + i.title), h("div", {}, i.text), i.look && h("div", { class: "dim" }, "Often behind it: " + i.look)); }),
+      x.fine.length > 0 && p("Looked fine: " + x.fine.join("; ") + ".", "dim"),
+      x.skipped.length > 0 && p("Not checked: " + x.skipped.join("; ") + ".", "dim"),
+      p(x.since ? "Compared with your scan of " + Util.dateText(x.since) + "." : "Your next scan of this car will be compared with this one.", "dim"),
+      p(Health.CANNOT, "dim"));
+  }
+
   SCREENS.result = function (a) {
     var r = a.rec, isLive = connected() && !a.saved && !r.typed && conn.sim === r.sim;
     if (!r.flashing && !Util.needsFlashing(r)) r.flashing = "no";
@@ -1500,6 +1771,8 @@ if (typeof module !== "undefined") module.exports = Util;
     if (a.saved) add(view, p("Saved " + Util.dateText(r.at) + (r.car ? ", " + r.car : ""), "dim"));
     if (r.incomplete) add(view, p("Incomplete: the connection dropped partway. Only what was read is shown.", "card note"));
     if (r.missing) add(view, p(Util.missingLine(r), "card note"));
+    if (r.health) add(view, healthCard(r.health));
+    else if (r.healthFailed) add(view, p("The early warning check did not finish. Read again to retry.", "card note"));
     var cards = Util.cards(r, CODES);
     cards.forEach(function (c, i) { add(view, codeCard(c, r, i === 0)); });
     Util.listNotes(r).forEach(function (n) { add(view, p(n, "dim")); });
@@ -1528,8 +1801,14 @@ if (typeof module !== "undefined") module.exports = Util;
     var saveBtn = btn(isSaved(r) ? "Saved" : "Save on this phone", function () {
       if (saveReport(r)) { this.textContent = "Saved"; this.disabled = true; toast("Saved"); }
       else toast("This browser is not letting the app save.");
-    }, "primary", { disabled: isSaved(r) });
-    add(view, [title("Report"), r.sim && p("This is from a simulated car. It is saved only if you save it.", "dim"), saveBtn,
+    }, "", { disabled: isSaved(r) });
+    var mail = h("a", { class: "btn primary", id: "mail" }, "Email me this report");
+    var aim = function () { mail.href = Util.mailLink(r, CODES, v, S.email); };
+    aim();
+    var to = h("input", { type: "text", id: "to", inputmode: "email", autocapitalize: "off", placeholder: "you@example.com", value: S.email, oninput: function () { S.email = this.value.trim().slice(0, 100); save(); aim(); } });
+    var mailCard = card(h("div", {}, h("label", { for: "to" }, "Your email (kept on this phone)"), to), mail,
+      p("This opens a draft in your mail app. Tap Send there. The VIN is left out.", "dim"));
+    add(view, [title("Report"), r.sim && p("This is from a simulated car. It is saved only if you save it.", "dim"), mailCard, saveBtn,
       h("div", { class: "row" },
         navigator.share && btn("Share", function () { navigator.share({ title: "Check engine report", text: text() }).then(null, function () {}); }),
         btn("Copy", function () { copy(text()); })),

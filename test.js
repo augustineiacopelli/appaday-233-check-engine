@@ -4,9 +4,10 @@ const fs = require('fs'), path = require('path'), vm = require('vm'), assert = r
 const html = fs.readFileSync(path.join(__dirname, 'index.html'), 'utf8');
 const part = id => new RegExp('<script id="' + id + '">\\n([\\s\\S]*?)\\n</script>').exec(html)[1];
 const os = require('os'), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ce-'));
-['core', 'sim', 'ble', 'codes', 'util'].forEach(n => fs.writeFileSync(path.join(dir, n + '.js'), part('ce-' + n)));
+['core', 'sim', 'ble', 'codes', 'health', 'util'].forEach(n => fs.writeFileSync(path.join(dir, n + '.js'), part('ce-' + n)));
 const load = n => require(path.join(dir, n + '.js'));
-const Core = load('core'), Sim = load('sim'), Util = load('util'), CODES = load('codes');
+global.Health = load('health');
+const Health = global.Health, Core = load('core'), Sim = load('sim'), Util = load('util'), CODES = load('codes');
 let n = 0, bad = 0;
 async function t(name, f) { try { await f(); n++; } catch (e) { bad++; console.log('FAIL ' + name + '\n  ' + e.message.split('\n').slice(0, 5).join('\n  ')); } }
 const quick = () => Promise.resolve();
@@ -48,6 +49,38 @@ async function scanOf(id) {
     const text = Util.logText(log, { at: 0, ua: 'x', reader: 'r' }).replace(/ /g, '');
     const hex = Array.from(scan.vin, c => c.charCodeAt(0).toString(16).toUpperCase()).join('');
     assert(!text.includes(scan.vin)); for (let i = 0; i + 6 <= hex.length; i += 2) assert(!text.includes(hex.slice(i, i + 6)), hex.slice(i, i + 6));
+  });
+  const check = async (id, running, earlier) => {
+    const s = new Core.Session(Sim.connect(id, { wait: quick, rand: () => .5, running }), {});
+    await s.probe(); await s.start();
+    const r = Util.record(await s.scan(), {}), data = await s.health();
+    return { h: Health.assess(data, r, earlier), data, r };
+  };
+  const titles = x => x.h.items.map(i => i.level + ' ' + i.title).join(' | ');
+  await t('healthy car raises nothing', async () => { const x = await check('healthy'); assert.equal(x.h.items.length, 0, titles(x)); assert(x.data.mode06); });
+  await t('light off, trouble building', async () => {
+    const x = await check('early'), s = titles(x);
+    assert(/watch Pending code: P0302/.test(s), s); assert(/watch Fuel trim drifting/.test(s), s);
+    assert(/watch Catalytic converter, bank 1: close/.test(s), s); assert(/watch Cylinder 2 is misfiring/.test(s), s);
+    assert(x.h.items.every(i => i.level === 'watch'), s);
+  });
+  await t('failed self test and hot engine are failing', async () => {
+    assert(/fail Catalytic converter, bank 1: self test failed/.test(titles(await check('converter'))));
+    assert(/fail Engine too hot/.test(titles(await check('hot'))));
+  });
+  await t('older car and engine off say what was not checked', async () => {
+    const o = await check('older'); assert(!o.data.mode06); assert(o.h.skipped.some(x => /own test results/.test(x)));
+    const off = await check('healthy', false); assert(off.h.skipped.some(x => /Fuel trim/.test(x))); assert.equal(off.h.items.length, 0, titles(off));
+  });
+  await t('self test limits', () => {
+    const j = (value, min, max, signed) => Health.judge({ value, min, max, signed }).state;
+    assert.equal(j(0, 0, 0), 'none'); assert.equal(j(0, 0, 65535), 'ok'); assert.equal(j(101, 0, 100), 'fail'); assert.equal(j(90, 0, 100), 'near'); assert.equal(j(40, 0, 100), 'ok');
+    assert.equal(j(50, 20, 80), 'ok'); assert.equal(j(78, 20, 80), 'near'); assert.equal(j(200, 100, 65535), 'ok'); assert.equal(j(105, 100, 65535), 'near'); assert.equal(j(-5, -100, 100, true), 'ok');
+  });
+  await t('change since last scan', async () => {
+    const x = await check('early'); const old = { at: 1, trim: 4, used: { '33.128': 0.6 } };
+    const s = titles(await check('early', true, [old])); assert(/Fuel trim has moved/.test(s), s); assert(/closer to its limit/.test(s), s);
+    assert(Health.lines(x.h).join('\n').includes('brake pads'));
   });
   await t('where the page is open', () => {
     const ios = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0)', droid = 'Mozilla/5.0 (Linux; Android 14)';
